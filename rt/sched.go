@@ -749,31 +749,36 @@ func (g *gor) String() string {
 	return g.name + " [" + at + "]"
 }
 
-// check returns the first rule broken here.
-func (s *sched) check(onlyRecoverable bool) (broken string, holds uint64) {
+// judge checks the rules in the current state. It returns the first that is
+// broken, or panics, and which Recoverable rules hold.
+func (s *sched) judge() (bad *Violation, holds uint64) {
 	if !s.inited || s.crash != nil || s.last != nil && !s.last.done && s.last.park.inside {
-		return "", 0
+		return nil, 0
 	}
+	name := ""
 	s.rule = true
-	defer func() { s.rule = false }()
+	defer func() {
+		s.rule = false
+		if r := recover(); r != nil {
+			bad = &Violation{Kind: "panic", Name: fmt.Sprintf("%v, in the rule %s", r, name), Detail: panicSite(string(debug.Stack()))}
+		}
+	}()
 	bit := uint64(1)
 	for i := range s.m.Rules {
 		r := &s.m.Rules[i]
-		if r.Recoverable {
+		name = r.Name
+		switch {
+		case r.Recoverable:
 			if r.Check() {
 				holds |= bit
 			}
 			bit <<= 1
-			continue
-		}
-		if onlyRecoverable || r.AtRest && len(s.gs) > 0 {
-			continue
-		}
-		if !r.Check() {
-			return r.Name, holds
+		case r.AtRest && len(s.gs) > 0:
+		case !r.Check():
+			return &Violation{Kind: "rule", Name: name}, holds
 		}
 	}
-	return "", holds
+	return nil, holds
 }
 
 // frozen reports whether goroutines are waiting and nothing at all can change

@@ -269,15 +269,7 @@ func (w *worker) run(it item) {
 
 // visit checks the rules in a new state; it reports a violation.
 func (w *worker) visit(key uint64, seg *segment, n int) bool {
-	broken, holds := "", uint64(0)
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				broken = fmt.Sprintf("a rule panicked: %v", r)
-			}
-		}()
-		broken, holds = w.s.check(false)
-	}()
+	bad, holds := w.s.judge()
 	if w.ruleChecks < 200 {
 		// A rule that writes to the state would send the search astray.
 		w.ruleChecks++
@@ -288,10 +280,10 @@ func (w *worker) visit(key uint64, seg *segment, n int) bool {
 		}
 	}
 	w.log.holds(key, holds)
-	if broken == "" {
+	if bad == nil {
 		return false
 	}
-	w.fail(&Violation{Kind: "rule", Name: broken}, seg.appendTo(nil, n))
+	w.fail(bad, seg.appendTo(nil, n))
 	return true
 }
 

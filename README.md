@@ -103,7 +103,7 @@ Each call happens in one step. Any other goroutine can run before it, and it can
 ### Why you can trust an answer
 
 - A violation is a run of your real code, and `-replay` repeats it.
-- Every run it repeats must reach the same state again. If something is outside its control (a random number, a package variable the model doesn't know), it stops and says so.
+- Every run it repeats must reach the same state again. If something outside its control (a random number, a package variable the model doesn't know) changes the result, it stops and says so.
 - After a pass it takes states it merged, continues from both ways of reaching them, and compares. A wrong merge fails the check.
 - `internal/fuzz` writes random concurrent programs both as Go and as TLA+, and compares the verdict and every reachable state with TLC, the reference checker.
 

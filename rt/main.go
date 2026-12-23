@@ -190,17 +190,8 @@ func (s *sched) lenient(run []uint64, keys map[uint64]bool, each func(before str
 		if s.crash != nil {
 			return &Violation{Kind: "panic", Name: s.crash.What, Detail: s.crash.Stack}
 		}
-		broken := ""
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					broken = fmt.Sprintf("a rule panicked: %v", r)
-				}
-			}()
-			broken, _ = s.check(false)
-		}()
-		if broken != "" {
-			return &Violation{Kind: "rule", Name: broken}
+		if bad, _ := s.judge(); bad != nil {
+			return bad
 		}
 		if keys[key] {
 			return &Violation{Kind: "unrecoverable"}
