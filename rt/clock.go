@@ -1,7 +1,6 @@
 package rt
 
 import (
-	"fmt"
 	"slices"
 	"time"
 )
@@ -41,11 +40,11 @@ func AfterFunc(d time.Duration, fn func()) *Timer {
 	s, p := theSched, theSched.cur
 	p.kids++
 	label := mix3(p.label, uint64(p.kids), 11)
-	path := fmt.Sprintf("%s.%d", p.path, p.kids)
+	name := p.String() + " timer"
 	runs := 0
 	return NewTimer(d, func() {
 		runs++
-		s.spawn(fmt.Sprintf("%s:%d", path, runs), label, -1, nil, mix(label, uint64(runs)), fn)
+		s.spawn(name, runs, label, -1, nil, mix(label, uint64(runs)), fn)
 	})
 }
 

@@ -54,7 +54,7 @@ func wire(it item) wireItem {
 }
 
 func (wi wireItem) item() item {
-	it := item{n: len(wi.Run), snap: &snapshot{wi.Key, wi.Hists}, extra: wi.Extra, next: wi.Next}
+	it := item{n: len(wi.Run), snap: &snapshot{key: wi.Key, hists: wi.Hists}, extra: wi.Extra, next: wi.Next}
 	if len(wi.Run) > 0 {
 		it.seg = &segment{ch: wi.Run}
 	}
@@ -170,6 +170,7 @@ type outcome struct {
 	level     int
 	reason    string // why the search stopped early, "" when it finished
 	took      time.Duration
+	cpu       time.Duration // of all workers
 	// trapped holds the states a Recoverable rule can't be reached from.
 	trapped map[uint64]bool
 }
@@ -202,19 +203,27 @@ func search(dir string, cfg *config, m *Model) (*outcome, error) {
 	}
 	events := make(chan event, cfg.workers*4)
 	conns := make([]*conn, cfg.workers)
+	o := &outcome{}
 	done := make(chan struct{})
 	defer func() {
 		close(done)
+		// A worker ends when its input does; one that is stuck is killed.
 		for _, c := range conns {
-			if c != nil {
-				_ = c.cmd.Process.Kill()
-				_ = c.cmd.Wait()
+			if c == nil {
+				continue
+			}
+			_ = c.in.Close()
+			stuck := time.AfterFunc(5*time.Second, func() { _ = c.cmd.Process.Kill() })
+			_ = c.cmd.Wait()
+			stuck.Stop()
+			if st := c.cmd.ProcessState; st != nil {
+				o.cpu += st.UserTime() + st.SystemTime()
 			}
 		}
 	}()
 	for i := range conns {
 		cmd := exec.Command(self, append([]string{"-worker", fmt.Sprint(i), "-table", path}, cfg.args()...)...)
-		cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GODEBUG=adaptivestackstart=1")
+		cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GODEBUG=gcshrinkstackoff=1")
 		cmd.Stderr = os.Stderr
 		in, err := cmd.StdinPipe()
 		if err != nil {
@@ -245,7 +254,6 @@ func search(dir string, cfg *config, m *Model) (*outcome, error) {
 		}()
 	}
 
-	o := &outcome{}
 	h := t.head
 	busy := make([]bool, len(conns))
 	next, waiting := make([]int, len(conns)), make([]int, len(conns))

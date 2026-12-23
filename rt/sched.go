@@ -116,7 +116,10 @@ type parking struct {
 }
 
 type gor struct {
-	path   string
+	// name is the action and its arguments, for the goroutine it started; n
+	// tells apart calls running at once, or the children of one goroutine.
+	name   string
+	n      int
 	id     uint64
 	label  uint64
 	action int // index of the action that started it, -1 for a child
@@ -126,9 +129,8 @@ type gor struct {
 	parent *gor
 	park   parking
 	pick   int
-	next   func() (struct{}, bool)
-	stop   func()
-	yield  func(struct{}) bool
+	fn     func()
+	co     *coroutine // nil until it first runs
 	killed bool
 	done   bool
 	// atomic counts the Calls the goroutine is inside of.
@@ -153,10 +155,10 @@ type sched struct {
 	m      *Model
 	lim    limits
 	gs     []*gor
+	idle   []*coroutine
 	cur    *gor
 	last   *gor
 	epoch  uint64
-	starts map[uint64]int
 	calls  []int
 	faults int
 	ticks  int
@@ -173,10 +175,15 @@ type sched struct {
 	// the variables read through Read.
 	proc, env, plain uint64
 	// sync is which locks of the process are held and what channels hold.
-	sync   uint64
-	w      walker
-	vars   []hashFn
-	varPtr []unsafe.Pointer
+	sync      uint64
+	w         walker
+	vars      []hashFn
+	varPtr    []unsafe.Pointer
+	varVal    []reflect.Value
+	plainOnly bool
+	// names and labels identify each action and argument choice.
+	names  [][]string
+	labels [][]uint64
 	chans  map[unsafe.Pointer]*chanInfo
 
 	crash *Failure
@@ -192,40 +199,86 @@ type Failure struct {
 var theSched *sched
 
 func newSched(m *Model, lim limits) *sched {
-	s := &sched{m: m, lim: lim, starts: map[uint64]int{}, chans: map[unsafe.Pointer]*chanInfo{}}
+	s := &sched{m: m, lim: lim, chans: map[unsafe.Pointer]*chanInfo{}}
 	s.w = walker{seen: map[unsafe.Pointer]uint64{}, stop: map[unsafe.Pointer]uint64{}}
 	for _, v := range m.Vars {
 		s.vars = append(s.vars, hasherOf(reflect.TypeOf(v.Ptr).Elem()))
 		s.varPtr = append(s.varPtr, reflect.ValueOf(v.Ptr).UnsafePointer())
+		s.varVal = append(s.varVal, reflect.ValueOf(v.Ptr).Elem())
 	}
+	for i := range m.Actions {
+		a := &m.Actions[i]
+		names, labels := make([]string, len(a.Args)), make([]uint64, len(a.Args))
+		for j, args := range a.Args {
+			names[j] = a.Name + "(" + args + ")"
+			labels[j] = mix(hashString(names[j]), 7)
+		}
+		s.names, s.labels = append(s.names, names), append(s.labels, labels)
+	}
+	s.plainOnly = !slices.ContainsFunc(m.Vars, func(v Var) bool { return !v.Plain })
 	theSched = s
 	return s
+}
+
+// rest is a state in which no goroutine runs and every variable is plain
+// data: copying it back replaces repeating the run that led to it.
+type rest struct {
+	vals          []reflect.Value
+	calls         []int
+	faults, ticks int
+	now           int64
+}
+
+// saveRest copies the state, or returns nil when that would miss something.
+func (s *sched) saveRest() *rest {
+	if !s.plainOnly || len(s.gs) > 0 || len(s.timers) > 0 || !s.inited {
+		return nil
+	}
+	r := &rest{vals: make([]reflect.Value, len(s.varPtr)), calls: slices.Clone(s.calls), faults: s.faults, ticks: s.ticks, now: s.now}
+	for i := range r.vals {
+		r.vals[i] = reflect.New(s.varVal[i].Type()).Elem()
+		r.vals[i].Set(s.varVal[i])
+	}
+	return r
+}
+
+func (s *sched) loadRest(r *rest) {
+	s.clear()
+	for i, v := range r.vals {
+		s.varVal[i].Set(v)
+	}
+	copy(s.calls, r.calls)
+	s.faults, s.ticks, s.now = r.faults, r.ticks, r.now
+	s.inited = true
 }
 
 // start of the virtual clock.
 var clockStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
+// reset starts a new run.
 func (s *sched) reset() {
+	s.clear()
+	s.m.Reset()
+}
+
+func (s *sched) clear() {
 	s.killAll()
 	s.epoch++
 	s.gs, s.cur, s.last = s.gs[:0], nil, nil
-	clear(s.starts)
 	clear(s.chans)
 	s.calls = append(s.calls[:0], make([]int, len(s.m.Actions))...)
 	s.faults, s.ticks, s.now = 0, 0, 0
 	s.timers, s.regs = s.timers[:0], s.regs[:0]
 	s.crash = nil
 	s.inited = s.m.Init == nil
-	s.m.Reset()
 }
 
 func (s *sched) killAll() {
-	for _, g := range slices.Backward(s.gs) {
+	for _, g := range s.gs {
 		g.killed = true
 	}
 	for _, g := range s.gs {
-		s.cur = g
-		g.stop()
+		s.kill(g)
 	}
 	s.gs, s.cur, s.last = s.gs[:0], nil, nil
 	s.timers = s.timers[:0]
@@ -276,25 +329,77 @@ func (s *sched) restore(hs []uint64) bool {
 	return n == len(hs)
 }
 
-func (s *sched) spawn(path string, label uint64, action int, parent *gor, hist uint64, fn func()) *gor {
-	g := &gor{path: path, id: hashString(path) & idMask, label: label, action: action, parent: parent, hist: hist}
+func (s *sched) spawn(name string, n int, label uint64, action int, parent *gor, hist uint64, fn func()) *gor {
+	id := mix3(label, uint64(n), 3)
+	if parent != nil {
+		id = mix3(parent.id, uint64(n), 5)
+	}
+	g := &gor{name: name, n: n, id: id & idMask, label: label, action: action, parent: parent, hist: hist}
 	s.register(&g.hist, g)
 	s.register(&g.folded, g)
 	g.park.what = "starts"
-	g.next, g.stop = iter.Pull(func(yield func(struct{}) bool) {
-		g.yield = yield
-		defer func() {
-			g.done = true
-			r := recover()
-			if _, killed := r.(killSignal); r == nil || killed || g.killed {
-				return
-			}
-			s.crash = &Failure{What: fmt.Sprint(r), Stack: panicSite(string(debug.Stack()))}
-		}()
-		fn()
-	})
+	g.fn = fn
 	s.gs = append(s.gs, g)
 	return g
+}
+
+// coroutine is a real goroutine that runs one scheduled goroutine after
+// another, so its stack grows once and not in every run.
+type coroutine struct {
+	g     *gor
+	next  func() (struct{}, bool)
+	yield func(struct{}) bool
+}
+
+func newCoroutine() *coroutine {
+	c := &coroutine{}
+	c.next, _ = iter.Pull(func(yield func(struct{}) bool) {
+		c.yield = yield
+		for {
+			c.run()
+			theSched.idle = append(theSched.idle, c)
+			yield(struct{}{})
+		}
+	})
+	return c
+}
+
+func (c *coroutine) run() {
+	g := c.g
+	defer func() {
+		g.done = true
+		r := recover()
+		if _, killed := r.(killSignal); r == nil || killed || g.killed {
+			return
+		}
+		theSched.crash = &Failure{What: fmt.Sprint(r), Stack: panicSite(string(debug.Stack()))}
+	}()
+	g.fn()
+}
+
+// proceed switches to g until it parks or ends.
+func (s *sched) proceed(g *gor) {
+	if g.co == nil {
+		if n := len(s.idle); n > 0 {
+			g.co, s.idle = s.idle[n-1], s.idle[:n-1]
+		} else {
+			g.co = newCoroutine()
+		}
+		g.co.g = g
+	}
+	g.co.next()
+}
+
+// kill unwinds g. Its deferred calls run, but nothing they do to locks,
+// channels or stand-ins has an effect.
+func (s *sched) kill(g *gor) {
+	g.killed = true
+	if g.co != nil && !g.done {
+		s.cur = g
+		s.proceed(g)
+		s.cur = nil
+	}
+	g.done = true
 }
 
 // panicSite keeps the frames of the panicking code from a stack dump.
@@ -326,8 +431,8 @@ func (s *sched) parkHere(p parking) int {
 	p.exclusive = p.exclusive || g.atomic > 0
 	p.inside = g.atomic > 0
 	g.park = p
-	if !g.yield(struct{}{}) || g.killed {
-		g.killed = true
+	g.co.yield(struct{}{})
+	if g.killed {
 		panic(killSignal{})
 	}
 	return g.pick
@@ -341,7 +446,7 @@ func (s *sched) resume(g *gor, variant int) {
 	}
 	g.pick = variant
 	s.cur, s.last = g, g
-	g.next()
+	s.proceed(g)
 	s.cur = nil
 	if !g.done {
 		return
@@ -463,7 +568,7 @@ func (s *sched) exec(c choice) {
 		s.fire()
 	case kindStart:
 		if c.id() == idMask {
-			s.resume(s.spawn("Init", 1, -1, nil, 1, func() {
+			s.resume(s.spawn("Init()", 1, 1, -1, nil, 1, func() {
 				s.m.Init()
 				s.inited = true
 			}), 0)
@@ -478,19 +583,25 @@ func (s *sched) start(i, j int) {
 	if a.Crash {
 		s.killAll()
 	}
-	name := a.Name + "(" + a.Args[j] + ")"
-	label := mix(hashString(name), 7)
-	s.starts[label]++
-	path := name + "#" + strconv.Itoa(s.starts[label])
+	name, label := s.names[i][j], s.labels[i][j]
 	before := mix3(s.proc, s.env, s.plain)
 	s.calls[i]++
-	g := s.spawn(path, label, i, nil, label, a.Run[j])
+	g := s.spawn(name, s.slot(label), label, i, nil, label, a.Run[j])
 	s.resume(g, 0)
 	if g.done && a.Calls > 0 && !a.Crash && !s.replaying && s.crash == nil {
 		// A call that changed nothing was not allowed: it is not a step.
 		s.hashVars()
 		if mix3(s.proc, s.env, s.plain) == before {
 			s.calls[i]--
+		}
+	}
+}
+
+// slot numbers calls of one action that run at the same time, from 1.
+func (s *sched) slot(label uint64) int {
+	for n := 1; ; n++ {
+		if !slices.ContainsFunc(s.gs, func(g *gor) bool { return g.label == label && g.n == n }) {
+			return n
 		}
 	}
 }
@@ -560,6 +671,21 @@ func (s *sched) key() uint64 {
 	return k
 }
 
+// memory is everything a crash leaves behind for the action that follows it.
+type memory struct {
+	proc, env, plain, sync uint64
+	now                    int64
+	faults, ticks          int
+}
+
+func (s *sched) memory() memory {
+	return memory{s.proc, s.env, s.plain, s.sync, s.now, s.faults, s.ticks}
+}
+
+func (s *sched) crashes(o option) bool {
+	return o.c.kind() == kindStart && o.c.id() != idMask && s.m.Actions[o.c.id()>>24].Crash
+}
+
 // family fingerprints a goroutine with those it started: two requests may be
 // alike and yet each wait for its own child.
 func (s *sched) family(g *gor) uint64 {
@@ -582,9 +708,8 @@ func (s *sched) describe(c choice) string {
 		if c.id() == idMask {
 			return "Init()"
 		}
-		a := &s.m.Actions[c.id()>>24]
-		label := mix(hashString(a.Name+"("+a.Args[c.id()&0xffffff]+")"), 7)
-		return fmt.Sprintf("%s(%s) [%d]", a.Name, a.Args[c.id()&0xffffff], s.starts[label]+1)
+		i, j := c.id()>>24, c.id()&0xffffff
+		return fmt.Sprintf("%s [%d]", s.names[i][j], s.slot(s.labels[i][j]))
 	}
 	g := s.find(c.id())
 	p := &g.park
@@ -610,15 +735,18 @@ func (s *sched) describe(c choice) string {
 			what += " TIMES OUT, it did take effect"
 		}
 	}
-	return displayPath(g.path) + ": " + what
+	return g.String() + ": " + what
 }
 
-func displayPath(path string) string {
-	name, n, ok := strings.Cut(path, "#")
-	if !ok {
-		return path
+// String names a goroutine in traces: "Poll() [1]", and "Poll() [1.2]" for the
+// second one that call started.
+func (g *gor) String() string {
+	at := strconv.Itoa(g.n)
+	for g.parent != nil {
+		g = g.parent
+		at = strconv.Itoa(g.n) + "." + at
 	}
-	return name + " [" + n + "]"
+	return g.name + " [" + at + "]"
 }
 
 // check returns the first rule broken here.
@@ -678,7 +806,7 @@ func waitsOnly(opts []option) bool {
 func (s *sched) stuck() string {
 	var out []string
 	for _, g := range s.gs {
-		out = append(out, displayPath(g.path)+" waits forever: "+g.park.what)
+		out = append(out, g.String()+" waits forever: "+g.park.what)
 	}
 	return strings.Join(out, "; ")
 }

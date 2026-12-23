@@ -2,7 +2,6 @@ package rt
 
 import (
 	"cmp"
-	"fmt"
 	"iter"
 	"reflect"
 	"slices"
@@ -34,7 +33,7 @@ func Go(fn func()) {
 	if !s.replaying {
 		hist = mix(p.hist, label)
 	}
-	s.spawn(fmt.Sprintf("%s.%d", p.path, p.kids), label, -1, p, hist, fn)
+	s.spawn("", p.kids, label, -1, p, hist, fn)
 }
 
 // Yield is a point where any other goroutine may run.
@@ -459,7 +458,7 @@ func (sel *selection) complete(i int) {
 		info.learn(v)
 		// A blocked sender's value takes the freed place in the buffer.
 		if w := sel.partner(info.send); w != nil {
-			ch.TrySend(w.val)
+			w.sel.cases[w.i].ch().TrySend(w.val)
 			w.sel.done, w.sel.chosen = true, w.i
 		}
 		return

@@ -41,6 +41,7 @@ func (g *segment) appendTo(out []choice, n int) []choice {
 type snapshot struct {
 	key   uint64
 	hists []uint64
+	rest  *rest
 }
 
 type item struct {
@@ -94,7 +95,9 @@ func (w *worker) seed() {
 	w.leave(nil, 0, w.snap(key), w.opts, -1)
 }
 
-func (w *worker) snap(key uint64) *snapshot { return &snapshot{key: key, hists: w.s.histories()} }
+func (w *worker) snap(key uint64) *snapshot {
+	return &snapshot{key: key, hists: w.s.histories(), rest: w.s.saveRest()}
+}
 
 // leave queues the choices other than the followed one, one item per cost.
 func (w *worker) leave(seg *segment, n int, sn *snapshot, opts []option, followed int) {
@@ -177,9 +180,12 @@ const nondeterministic = "the same choices gave a different result, so something
 // run searches one item.
 func (w *worker) run(it item) {
 	s := w.s
-	w.buf = it.seg.appendTo(w.buf[:0], it.n)
-	if err := w.replay(w.buf, it.snap); err != nil {
-		w.fail(&Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}, w.buf)
+	if it.snap.rest != nil {
+		s.loadRest(it.snap.rest)
+		s.replaying = false
+		s.hashVars()
+	} else if err := w.replay(it.seg.appendTo(w.buf[:0], it.n), it.snap); err != nil {
+		w.fail(&Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}, it.seg.appendTo(nil, it.n))
 		return
 	}
 	w.opts = s.options(w.opts)
@@ -192,6 +198,7 @@ func (w *worker) run(it item) {
 	seg := &segment{up: it.seg, upN: it.n}
 	key := it.snap.key
 	for n := it.n + 1; ; n++ {
+		before := s.memory()
 		from := key
 		external := w.external(c)
 		s.exec(c)
@@ -204,7 +211,7 @@ func (w *worker) run(it item) {
 		}
 		if !w.t.add(key) {
 			w.log.edge(from, key, external)
-			if audited(key) {
+			if audited(key) && key != from {
 				w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
 			}
 			return
@@ -232,6 +239,11 @@ func (w *worker) run(it item) {
 			return
 		}
 		w.opts = s.options(w.opts)
+		if c.kind() == kindRun && s.memory() == before {
+			// A crash only sees what is stored. Nothing was stored since the
+			// state before this one, so crashing there already covers it.
+			w.opts = slices.DeleteFunc(w.opts, s.crashes)
+		}
 		if len(s.gs) > 0 && s.lim.deadlock && waitsOnly(w.opts) {
 			sn, waits := w.snap(key), s.stuck()
 			w.buf = seg.appendTo(w.buf[:0], n)
@@ -405,23 +417,36 @@ func (l *stateLog) shortest(keys map[uint64]bool) []choice {
 	return best.seg.appendTo(nil, best.n)
 }
 
-// successors fingerprints everything that can happen next from a sample.
-func (w *worker) successors(sm sample) ([]uint64, error) {
+// successors fingerprints everything that can happen next from a sample, with
+// a description of each.
+func (w *worker) successors(sm sample) (map[uint64]string, error) {
 	sn := &snapshot{key: sm.Key, hists: sm.Hists}
 	if err := w.replay(sm.Run, sn); err != nil {
 		return nil, err
 	}
 	opts := slices.Clone(w.s.options(nil))
-	var out []uint64
+	out := map[uint64]string{}
 	for _, o := range opts {
 		if err := w.replay(sm.Run, sn); err != nil {
 			return nil, err
 		}
+		text := w.s.describe(o.c)
 		w.s.exec(o.c)
-		out = append(out, w.s.key())
+		out[w.s.key()] = text
+	}
+	return out, nil
+}
+
+// onlyIn describes the futures a has and b lacks.
+func onlyIn(a, b map[uint64]string) string {
+	var out []string
+	for k, text := range a {
+		if _, ok := b[k]; !ok {
+			out = append(out, text)
+		}
 	}
 	slices.Sort(out)
-	return slices.Compact(out), nil
+	return strings.Join(out, "; ")
 }
 
 // audit compares states that were merged: two runs that reached one
@@ -447,12 +472,17 @@ func (w *worker) audit(samples []sample, budget int) (int, *Violation) {
 		pairs++
 		x, err1 := w.successors(a)
 		y, err2 := w.successors(sm)
-		if err1 == nil && err2 == nil && slices.Equal(x, y) {
+		if err := errors.Join(err1, err2); err != nil {
+			return pairs, &Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}
+		}
+		if onlyIn(x, y) == "" && onlyIn(y, x) == "" {
 			continue
 		}
 		v := &Violation{Kind: "tool", Name: "states merged wrongly", Detail: "two runs the search took for the same state go on " +
 			"differently: the code keeps state the checker cannot see, such as a variable shared by goroutines without a lock or an " +
-			"env variable read outside tla.Call"}
+			"env variable read outside tla.Call.\n" +
+			"Steps that differ, reached one way: " + onlyIn(x, y) + "\nand the other way: " + onlyIn(y, x) +
+			"\nThe other run: -replay " + encodeChoices(a.Run)}
 		for _, c := range sm.Run {
 			v.Choices = append(v.Choices, uint64(c))
 		}
@@ -461,7 +491,15 @@ func (w *worker) audit(samples []sample, budget int) (int, *Violation) {
 	return pairs, nil
 }
 
-// labels renders a run for -replay.
+func encodeChoices(run []choice) string {
+	out := make([]uint64, len(run))
+	for i, c := range run {
+		out[i] = uint64(c)
+	}
+	return encodeRun(out)
+}
+
+// encodeRun renders a run for -replay.
 func encodeRun(run []uint64) string {
 	parts := make([]string, len(run))
 	for i, c := range run {

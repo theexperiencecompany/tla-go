@@ -124,8 +124,8 @@ func run(m *Model, c *config) (int, error) {
 		w := &worker{s: s, buckets: map[int][]item{}, log: &stateLog{}}
 		audited, v = w.audit(o.samples, c.audit)
 	}
-	counts := fmt.Sprintf("%d states generated, %d distinct states found, %d left to search. Finished in %s.",
-		o.generated, o.distinct, o.waiting, o.took.Round(time.Millisecond))
+	counts := fmt.Sprintf("%d states generated, %d distinct states found, %d left to search. Finished in %s (%s of CPU).",
+		o.generated, o.distinct, o.waiting, o.took.Round(time.Millisecond), o.cpu.Round(10*time.Millisecond))
 	if v != nil {
 		if v.Kind != "tool" {
 			v = s.shrink(v, o.trapped)
@@ -280,15 +280,16 @@ func (s *sched) shrink(v *Violation, keys map[uint64]bool) *Violation {
 }
 
 // trace prints a run: each step and what it changed. Steps that changed
-// nothing are counted, not shown.
+// nothing are counted, not shown, unless they are a call starting, a failure,
+// a choice or the clock.
 func (s *sched) trace(run []uint64, out *os.File, c *config) ([]uint64, *Violation) {
 	before := &picture{}
 	n, quiet := 1, 0
-	step := func(title string) {
+	step := func(title string, notable bool) {
 		now := s.picture()
 		lines := changes(before, now)
 		before = now
-		if len(lines) == 0 && !c.verbose && n > 1 {
+		if len(lines) == 0 && !c.verbose && !notable {
 			quiet++
 			n++
 			return
@@ -304,8 +305,8 @@ func (s *sched) trace(run []uint64, out *os.File, c *config) ([]uint64, *Violati
 		n++
 	}
 	s.reset()
-	step("initial state")
-	taken, v := s.lenient(run, nil, func(text string, _ choice) { step(text) })
+	step("initial state", true)
+	taken, v := s.lenient(run, nil, func(text string, c choice) { step(text, c.kind() != kindRun || c.variant() > 0) })
 	if quiet > 0 {
 		fmt.Fprintf(out, "\n  … %d more steps that only read or wait\n", quiet)
 	}
