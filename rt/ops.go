@@ -312,6 +312,31 @@ type waiter struct {
 	i   int
 }
 
+// served marks a waiting goroutine's operation done by the other side, which
+// took its value or gave it v. Which of several waiters was served is
+// part of the state before the waiter itself runs again.
+func (w *waiter) served(v reflect.Value) {
+	w.sel.done, w.sel.chosen = true, w.i
+	s := theSched
+	if s.replaying {
+		return
+	}
+	h := uint64(w.i) + 1
+	if v.IsValid() {
+		h = mix(h, s.hashValue(v))
+	}
+	s.saw(w.g, h)
+}
+
+// hashValue hashes a value reflection holds.
+func (s *sched) hashValue(v reflect.Value) uint64 {
+	box := reflect.New(v.Type())
+	box.Elem().Set(v)
+	s.w.reset()
+	hasherOf(v.Type())(&s.w, box.UnsafePointer())
+	return s.w.h
+}
+
 type chanInfo struct {
 	obj    Sync
 	closed bool
@@ -332,11 +357,7 @@ func (c *chanInfo) learn(v reflect.Value) {
 	s := theSched
 	c.obj.learn()
 	if s.cur != nil && !s.replaying && c.obj.root == s.epoch && v.IsValid() {
-		box := reflect.New(v.Type())
-		box.Elem().Set(v)
-		s.w.reset()
-		hasherOf(v.Type())(&s.w, box.UnsafePointer())
-		s.saw(s.cur, s.w.h)
+		s.saw(s.cur, s.hashValue(v))
 	}
 }
 
@@ -396,26 +417,52 @@ func (s *SendCase[T]) value() reflect.Value        { return reflect.ValueOf(&s.v
 func (s *SendCase[T]) deliver(reflect.Value, bool) {}
 func (s *SendCase[T]) got() reflect.Value          { return reflect.Value{} }
 
-// possible reports whether case i of sel could complete now. A channel closed
-// by code that is not instrumented (a context's Done) is seen by trying it.
-func (sel *selection) possible(i int) bool {
-	c := sel.cases[i]
-	ch := c.ch()
-	if ch.IsNil() {
-		return false
+// move is one way a select can go on: case i, and on an unbuffered channel the
+// goroutine on the other end. i is -1 for the default case.
+type move struct {
+	i    int
+	with *waiter
+}
+
+// moves lists every way to go on now. A goroutine that waits is only about to
+// use the channel, so any of several may be the one that gets there first, and
+// a select with a default may still find none of them there.
+func (sel *selection) moves(hasDefault bool) []move {
+	var out []move
+	sure := false
+	for i, c := range sel.cases {
+		ch := c.ch()
+		if ch.IsNil() {
+			continue
+		}
+		info := chanOf(ch.UnsafePointer())
+		others := info.send
+		now := ch.Len() > 0
+		if c.sends() {
+			others, now = info.recv, ch.Len() < ch.Cap()
+		}
+		// A channel closed by code that is not instrumented, such as a
+		// context's Done, is seen by trying it.
+		if !info.closed && !now && !c.sends() && closedNow(ch) {
+			info.closed = true
+		}
+		if now || info.closed {
+			out, sure = append(out, move{i: i}), true
+			continue
+		}
+		if ch.Cap() > 0 {
+			continue
+		}
+		for k := range others {
+			if w := others[k]; w.sel != sel && !w.sel.done && !w.g.killed && !w.g.done {
+				out = append(out, move{i, &w})
+			}
+		}
 	}
-	info := chanOf(ch.UnsafePointer())
-	if c.sends() {
-		return info.closed || ch.Len() < ch.Cap() || sel.partner(info.recv) != nil
+	if hasDefault && !sure {
+		out = append(out, move{i: -1})
 	}
-	if ch.Len() > 0 || info.closed || sel.partner(info.send) != nil {
-		return true
-	}
-	if closedNow(ch) {
-		info.closed = true
-		return true
-	}
-	return false
+	return out
 }
 
 // closedNow distinguishes an empty open channel from a closed one.
@@ -424,76 +471,48 @@ func closedNow(ch reflect.Value) bool {
 	return !ok && v.IsValid()
 }
 
-// partner finds a goroutine waiting on the other end.
-func (sel *selection) partner(ws []waiter) *waiter {
-	for i := range ws {
-		if w := &ws[i]; w.sel != sel && !w.sel.done && !w.g.killed && !w.g.done {
-			return w
-		}
-	}
-	return nil
-}
-
-// complete performs case i.
-func (sel *selection) complete(i int) {
-	c := sel.cases[i]
+// complete performs a move.
+func (sel *selection) complete(m move) {
+	c := sel.cases[m.i]
 	ch := c.ch()
 	info := chanOf(ch.UnsafePointer())
-	if c.sends() {
-		if info.closed {
-			panic("send on closed channel")
-		}
-		if w := sel.partner(info.recv); w != nil {
-			w.sel.cases[w.i].deliver(c.value(), true)
-			w.sel.done, w.sel.chosen = true, w.i
+	switch {
+	case c.sends() && info.closed:
+		panic("send on closed channel")
+	case c.sends():
+		if m.with != nil {
+			m.with.sel.cases[m.with.i].deliver(c.value(), true)
+			m.with.served(c.value())
 		} else {
 			ch.TrySend(c.value())
 		}
 		info.learn(c.value())
-		return
-	}
-	if ch.Len() > 0 {
+	case m.with != nil:
+		c.deliver(m.with.val, true)
+		m.with.served(reflect.Value{})
+		info.learn(m.with.val)
+	case ch.Len() > 0:
 		v, ok := ch.TryRecv()
 		c.deliver(v, ok)
 		info.learn(v)
-		// A blocked sender's value takes the freed place in the buffer.
-		if w := sel.partner(info.send); w != nil {
-			w.sel.cases[w.i].ch().TrySend(w.val)
-			w.sel.done, w.sel.chosen = true, w.i
-		}
-		return
+	default:
+		c.deliver(reflect.Value{}, false)
+		info.learn(reflect.Value{})
 	}
-	if w := sel.partner(info.send); w != nil {
-		c.deliver(w.val, true)
-		w.sel.done, w.sel.chosen = true, w.i
-		info.learn(w.val)
-		return
-	}
-	c.deliver(reflect.Value{}, false)
-	info.learn(reflect.Value{})
 }
 
 // Select performs one of the cases, or none (-1) when it may not block.
 func Select(hasDefault bool, cases ...Case) int {
 	sel := &selection{cases: cases}
-	possible := func() []int {
-		var out []int
-		for i := range cases {
-			if sel.possible(i) {
-				out = append(out, i)
-			}
-		}
-		return out
-	}
 	if !running() {
-		if p := possible(); len(p) > 0 {
-			sel.complete(p[0])
-			return p[0]
+		moves := sel.moves(hasDefault)
+		if len(moves) == 0 {
+			panic(outside("a channel operation"))
 		}
-		if hasDefault {
-			return -1
+		if moves[0].i >= 0 {
+			sel.complete(moves[0])
 		}
-		panic(outside("a channel operation"))
+		return moves[0].i
 	}
 	s, g := theSched, theSched.cur
 	if g.killed {
@@ -504,14 +523,14 @@ func Select(hasDefault bool, cases ...Case) int {
 		sel.enlist(g)
 		defer sel.leave()
 	}
-	i := s.parkHere(parking{
+	pick := s.parkHere(parking{
 		what:  selectName(cases, hasDefault),
-		ready: func() bool { return hasDefault || sel.done || len(possible()) > 0 },
+		ready: func() bool { return sel.done || len(sel.moves(hasDefault)) > 0 },
 		variants: func() int {
 			if sel.done {
 				return 1
 			}
-			return max(len(possible()), 1)
+			return len(sel.moves(hasDefault))
 		},
 	})
 	if sel.done {
@@ -520,14 +539,12 @@ func Select(hasDefault bool, cases ...Case) int {
 		s.saw(g, uint64(sel.chosen))
 		return sel.chosen
 	}
-	p := possible()
-	if len(p) == 0 {
-		s.saw(g, 0)
-		return -1
+	m := sel.moves(hasDefault)[pick]
+	s.saw(g, uint64(m.i+1))
+	if m.i >= 0 {
+		sel.complete(m)
 	}
-	s.saw(g, uint64(p[i])+1)
-	sel.complete(p[i])
-	return p[i]
+	return m.i
 }
 
 func (sel *selection) enlist(g *gor) {
