@@ -441,8 +441,9 @@ func (s *sched) parkHere(p parking) int {
 // resume runs g until it parks again or ends.
 func (s *sched) resume(g *gor, variant int) {
 	if !s.replaying {
-		// What g sees of shared memory is what it holds right now.
-		g.hist = mix3(g.hist, s.proc, uint64(variant))
+		// What g sees of shared memory is what it holds right now. What the
+		// variant means is noted by the operation itself.
+		g.hist = mix(g.hist, s.proc)
 	}
 	g.pick = variant
 	s.cur, s.last = g, g

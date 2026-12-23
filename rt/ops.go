@@ -103,6 +103,7 @@ func Choose[T any](what string, options []T) T {
 		what: what, exclusive: true, variants: func() int { return len(options) },
 		options: func(i int) string { return show(reflect.ValueOf(&options[i]).Elem(), 0) },
 	})
+	theSched.saw(theSched.cur, uint64(i)+1)
 	return options[i]
 }
 
@@ -113,10 +114,12 @@ func Maybe(what string, args []any) bool {
 	if !running() {
 		return false
 	}
-	return theSched.parkHere(parking{
+	i := theSched.parkHere(parking{
 		what: what, args: args, exclusive: true, maybe: true, variants: func() int { return 2 },
 		options: func(i int) string { return [2]string{"no", "yes"}[i] },
-	}) == 1
+	})
+	theSched.saw(theSched.cur, uint64(i)+1)
+	return i == 1
 }
 
 // Sync is the history a synchronisation object carries between goroutines. A
