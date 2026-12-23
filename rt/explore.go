@@ -1,0 +1,485 @@
+package rt
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// The search. An item is a run to repeat up to a state plus one new choice to
+// make there. A worker repeats the run, makes the choice, then keeps going
+// along the most ordinary choice until it meets a state already seen, leaving
+// an item behind for every other choice on the way. Items wait in buckets by
+// cost (interruptions, failures and crashes so far); all of a bucket is
+// searched before the next, so the first violation found is a simplest one.
+
+type segment struct {
+	up  *segment
+	upN int
+	ch  []choice
+}
+
+// appendTo rebuilds the first n choices of the run through this segment.
+func (g *segment) appendTo(out []choice, n int) []choice {
+	if g == nil {
+		return out
+	}
+	if n <= g.upN {
+		return g.up.appendTo(out, n)
+	}
+	out = g.up.appendTo(out, g.upN)
+	return append(out, g.ch[:n-g.upN]...)
+}
+
+// snapshot is what a replay cannot recompute cheaply: the state's fingerprint
+// and every history in it.
+type snapshot struct {
+	key   uint64
+	hists []uint64
+}
+
+type item struct {
+	seg  *segment
+	n    int
+	snap *snapshot
+	// extra and next pick the choice: the next-th of those that cost extra
+	// more than the run so far, not counting the one already followed.
+	extra, next int
+}
+
+// Violation is a broken rule and the choices that lead to it.
+type Violation struct {
+	Kind    string // "rule", "panic", "deadlock", "unrecoverable", "tool"
+	Name    string
+	Detail  string
+	Choices []uint64
+}
+
+type worker struct {
+	s       *sched
+	t       *table
+	buckets map[int][]item
+	level   int
+	buf     []choice
+	opts    []option
+	log     *stateLog
+	hits    int
+	found   *Violation
+	// ruleChecks counts how often rules were seen to leave the state alone.
+	ruleChecks int
+}
+
+// audited selects the states whose merging is double-checked afterwards.
+func audited(key uint64) bool { return key%509 == 0 }
+
+func (w *worker) push(cost int, it item) { w.buckets[cost] = append(w.buckets[cost], it) }
+
+// seed queues the initial state. Exactly one worker calls it.
+func (w *worker) seed() {
+	s := w.s
+	s.reset()
+	s.replaying = false
+	key := s.key()
+	w.t.add(key)
+	w.log.tree(0, key, false)
+	if w.visit(key, nil, 0) {
+		return
+	}
+	w.opts = s.options(w.opts)
+	w.leave(nil, 0, w.snap(key), w.opts, -1)
+}
+
+func (w *worker) snap(key uint64) *snapshot { return &snapshot{key: key, hists: w.s.histories()} }
+
+// leave queues the choices other than the followed one, one item per cost.
+func (w *worker) leave(seg *segment, n int, sn *snapshot, opts []option, followed int) {
+	var costs uint64
+	for i, o := range opts {
+		if i != followed {
+			costs |= 1 << o.cost
+		}
+	}
+	for cost := range 64 {
+		if costs&(1<<cost) != 0 {
+			w.push(w.level+cost, item{seg: seg, n: n, snap: sn, extra: cost})
+		}
+	}
+}
+
+// ordinary is the index of the choice a run follows by itself.
+func ordinary(opts []option) int {
+	first := 0
+	for i, o := range opts {
+		if o.cost < opts[first].cost {
+			first = i
+		}
+	}
+	return first
+}
+
+// pick returns the choice it stands for and whether there are more like it.
+func (it *item) pick(opts []option) (c choice, more bool) {
+	followed := ordinary(opts)
+	if it.seg == nil {
+		followed = -1
+	}
+	k := 0
+	for i, o := range opts {
+		if i == followed || o.cost != it.extra {
+			continue
+		}
+		if k == it.next {
+			c = o.c
+		} else if k > it.next {
+			return c, true
+		}
+		k++
+	}
+	return c, false
+}
+
+// replay repeats a run and puts back its histories.
+func (w *worker) replay(run []choice, sn *snapshot) error {
+	s := w.s
+	s.reset()
+	s.replaying = true
+	for i, c := range run {
+		if c.kind() == kindRun && s.find(c.id()) == nil {
+			return fmt.Errorf("step %d of a repeated run is gone", i+1)
+		}
+		s.exec(c)
+	}
+	s.replaying = false
+	if !s.restore(sn.hists) {
+		return errors.New("a repeated run created a different number of goroutines, locks or calls")
+	}
+	if key := s.key(); key != sn.key {
+		return fmt.Errorf("a repeated run ended in a different state")
+	}
+	return nil
+}
+
+func (w *worker) fail(v *Violation, run []choice) {
+	for _, c := range run {
+		v.Choices = append(v.Choices, uint64(c))
+	}
+	w.found = v
+}
+
+const nondeterministic = "the same choices gave a different result, so something the code depends on is not under the checker's " +
+	"control: a package variable outside the model, a goroutine or clock in a package that is not instrumented, or randomness"
+
+// run searches one item.
+func (w *worker) run(it item) {
+	s := w.s
+	w.buf = it.seg.appendTo(w.buf[:0], it.n)
+	if err := w.replay(w.buf, it.snap); err != nil {
+		w.fail(&Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}, w.buf)
+		return
+	}
+	w.opts = s.options(w.opts)
+	c, more := it.pick(w.opts)
+	if more {
+		rest := it
+		rest.next++
+		w.push(w.level, rest)
+	}
+	seg := &segment{up: it.seg, upN: it.n}
+	key := it.snap.key
+	for n := it.n + 1; ; n++ {
+		from := key
+		external := w.external(c)
+		s.exec(c)
+		seg.ch = append(seg.ch, c)
+		key = s.key()
+		w.t.head.generated.Add(1)
+		if s.crash != nil {
+			w.fail(&Violation{Kind: "panic", Name: s.crash.What, Detail: s.crash.Stack}, seg.appendTo(nil, n))
+			return
+		}
+		if !w.t.add(key) {
+			w.log.edge(from, key, external)
+			if audited(key) {
+				w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
+			}
+			return
+		}
+		w.log.tree(from, key, external)
+		if len(s.gs) == 0 {
+			w.t.head.idle.Add(1)
+			if debugSample != nil && key%997 == 0 {
+				p := s.picture()
+				for _, path := range p.order {
+					if !isZeroText(p.leaves[path]) {
+						fmt.Fprintf(debugSample, "%s=%s\n", path, p.leaves[path])
+					}
+				}
+				fmt.Fprintln(debugSample, "----")
+			}
+		}
+		if audited(key) {
+			w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
+		}
+		if w.log.recoverable {
+			w.log.path(key, seg, n)
+		}
+		if w.visit(key, seg, n) {
+			return
+		}
+		w.opts = s.options(w.opts)
+		if len(s.gs) > 0 && s.lim.deadlock && waitsOnly(w.opts) {
+			sn, waits := w.snap(key), s.stuck()
+			w.buf = seg.appendTo(w.buf[:0], n)
+			if s.frozen(w.opts) {
+				w.fail(&Violation{Kind: "deadlock", Name: "Deadlock", Detail: waits}, w.buf)
+				return
+			}
+			if err := w.replay(w.buf, sn); err != nil {
+				w.fail(&Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}, w.buf)
+				return
+			}
+		}
+		if len(w.opts) == 0 {
+			return
+		}
+		first := ordinary(w.opts)
+		if len(w.opts) > 1 {
+			w.leave(seg, n, w.snap(key), w.opts, first)
+		}
+		c = w.opts[first].c
+	}
+}
+
+// visit checks the rules in a new state; it reports a violation.
+func (w *worker) visit(key uint64, seg *segment, n int) bool {
+	broken, holds := "", uint64(0)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				broken = fmt.Sprintf("a rule panicked: %v", r)
+			}
+		}()
+		broken, holds = w.s.check(false)
+	}()
+	if w.ruleChecks < 200 {
+		// A rule that writes to the state would send the search astray.
+		w.ruleChecks++
+		if w.s.key() != key {
+			w.fail(&Violation{Kind: "tool", Name: "a rule changes the state", Detail: "a rule must only read: keep what it " +
+				"remembers in another package"}, seg.appendTo(nil, n))
+			return true
+		}
+	}
+	w.log.holds(key, holds)
+	if broken == "" {
+		return false
+	}
+	w.fail(&Violation{Kind: "rule", Name: broken}, seg.appendTo(nil, n))
+	return true
+}
+
+// external reports whether choice c is something a Recoverable rule may not
+// rely on.
+func (w *worker) external(c choice) bool {
+	switch c.kind() {
+	case kindRun:
+		p := &w.s.find(c.id()).park
+		return (p.faulty || p.maybe) && c.variant() > 0
+	case kindStart:
+		if c.id() == idMask {
+			return false
+		}
+		a := &w.s.m.Actions[c.id()>>24]
+		return a.External || a.Crash
+	}
+	return false
+}
+
+// stateLog is what one worker writes down for the checks made after the
+// search: the state graph, when a Recoverable rule needs it, and samples of
+// states reached in two ways.
+type stateLog struct {
+	recoverable bool
+	graph       *bufio.Writer
+	samples     []sample
+	paths       []pathRecord
+	file        *os.File
+}
+
+type sample struct {
+	Key   uint64
+	Run   []choice
+	Hists []uint64
+}
+
+type pathRecord struct {
+	key uint64
+	seg *segment
+	n   int
+}
+
+const (
+	recEdge  = 1
+	recHolds = 2
+	recSize  = 17
+)
+
+func newStateLog(dir string, worker int, m *Model) (*stateLog, error) {
+	l := &stateLog{recoverable: slices.ContainsFunc(m.Rules, func(r Rule) bool { return r.Recoverable })}
+	if !l.recoverable {
+		return l, nil
+	}
+	f, err := os.Create(filepath.Join(dir, fmt.Sprintf("graph-%d", worker)))
+	if err != nil {
+		return nil, err
+	}
+	l.file = f
+	l.graph = bufio.NewWriterSize(f, 1<<20)
+	return l, nil
+}
+
+func (l *stateLog) record(kind byte, a, b uint64) {
+	var rec [recSize]byte
+	rec[0] = kind
+	binary.LittleEndian.PutUint64(rec[1:], a)
+	binary.LittleEndian.PutUint64(rec[9:], b)
+	_, _ = l.graph.Write(rec[:])
+}
+
+func (l *stateLog) edge(from, to uint64, external bool) {
+	if l.recoverable && !external && from != to {
+		l.record(recEdge, from, to)
+	}
+}
+
+func (l *stateLog) tree(from, to uint64, external bool) {
+	if from != 0 {
+		l.edge(from, to, external)
+	}
+}
+
+func (l *stateLog) holds(key, rules uint64) {
+	if l.recoverable {
+		l.record(recHolds, key, rules)
+	}
+}
+
+func (l *stateLog) path(key uint64, seg *segment, n int) {
+	l.paths = append(l.paths, pathRecord{key, seg, n})
+}
+
+const maxSamples = 4000
+
+func (l *stateLog) sample(key uint64, run []choice, sn *snapshot) {
+	if len(l.samples) < maxSamples {
+		l.samples = append(l.samples, sample{key, run, sn.hists})
+	}
+}
+
+func (l *stateLog) close() error {
+	if l.graph == nil {
+		return nil
+	}
+	if err := l.graph.Flush(); err != nil {
+		return err
+	}
+	return l.file.Close()
+}
+
+// shortest returns the shortest recorded run to one of the given states.
+func (l *stateLog) shortest(keys map[uint64]bool) []choice {
+	var best *pathRecord
+	for i := range l.paths {
+		if p := &l.paths[i]; keys[p.key] && (best == nil || p.n < best.n) {
+			best = p
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return best.seg.appendTo(nil, best.n)
+}
+
+// successors fingerprints everything that can happen next from a sample.
+func (w *worker) successors(sm sample) ([]uint64, error) {
+	sn := &snapshot{key: sm.Key, hists: sm.Hists}
+	if err := w.replay(sm.Run, sn); err != nil {
+		return nil, err
+	}
+	opts := slices.Clone(w.s.options(nil))
+	var out []uint64
+	for _, o := range opts {
+		if err := w.replay(sm.Run, sn); err != nil {
+			return nil, err
+		}
+		w.s.exec(o.c)
+		out = append(out, w.s.key())
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// audit compares states that were merged: two runs that reached one
+// fingerprint must have the same futures. It returns how many pairs it
+// compared and the first pair that differs.
+func (w *worker) audit(samples []sample, budget int) (int, *Violation) {
+	first := map[uint64]sample{}
+	done := map[uint64]int{}
+	pairs := 0
+	for _, sm := range samples {
+		a, ok := first[sm.Key]
+		if !ok {
+			first[sm.Key] = sm
+			continue
+		}
+		if slices.Equal(a.Run, sm.Run) || done[sm.Key] >= 2 {
+			continue
+		}
+		if pairs >= budget {
+			break
+		}
+		done[sm.Key]++
+		pairs++
+		x, err1 := w.successors(a)
+		y, err2 := w.successors(sm)
+		if err1 == nil && err2 == nil && slices.Equal(x, y) {
+			continue
+		}
+		v := &Violation{Kind: "tool", Name: "states merged wrongly", Detail: "two runs the search took for the same state go on " +
+			"differently: the code keeps state the checker cannot see, such as a variable shared by goroutines without a lock or an " +
+			"env variable read outside tla.Call"}
+		for _, c := range sm.Run {
+			v.Choices = append(v.Choices, uint64(c))
+		}
+		return pairs, v
+	}
+	return pairs, nil
+}
+
+// labels renders a run for -replay.
+func encodeRun(run []uint64) string {
+	parts := make([]string, len(run))
+	for i, c := range run {
+		parts[i] = fmt.Sprintf("%x", c)
+	}
+	return strings.Join(parts, ".")
+}
+
+func decodeRun(text string) ([]uint64, error) {
+	var out []uint64
+	for p := range strings.SplitSeq(text, ".") {
+		var c uint64
+		if _, err := fmt.Sscanf(p, "%x", &c); err != nil {
+			return nil, fmt.Errorf("read replay step %q: %w", p, err)
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+var debugSample *os.File
