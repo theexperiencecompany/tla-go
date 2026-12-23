@@ -61,6 +61,7 @@ func TestVerdicts(t *testing.T) {
 		{model: "models/condition", want: []string{pass}},
 		{model: "models/clockcut", want: []string{pass, "Warning: some runs had timers left"}},
 		{model: "models/clockcut", args: []string{"-max-clock", "20"}, want: []string{pass}},
+		{model: "models/endless", code: 2, want: []string{"a step has not ended after", "endless.Add"}},
 		{model: "models/clone", want: []string{pass, " 64 distinct states"}},
 		{model: "models/direct", want: []string{pass}},
 	} {

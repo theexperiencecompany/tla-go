@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // The search. An item is a run to repeat up to a state plus one new choice to
@@ -76,6 +79,10 @@ type worker struct {
 	found   *Violation
 	// ruleChecks counts how often rules were seen to leave the state alone.
 	ruleChecks int
+	// beat is odd while a step runs; at and atN are the run before it.
+	beat atomic.Uint64
+	at   atomic.Pointer[segment]
+	atN  atomic.Int64
 }
 
 // audited selects the states whose merging is double-checked afterwards: all
@@ -209,6 +216,41 @@ func (w *worker) fail(v *Violation, run []choice) {
 const nondeterministic = "the same choices gave a different result, so something the code depends on is not under the checker's " +
 	"control: a package variable outside the model, a goroutine or clock in a package that is not instrumented, or randomness"
 
+// stepLimit is how long one step may take before it counts as endless.
+const stepLimit = 30 * time.Second
+
+// watch reports a step that does not end, with the run that leads to it and
+// where the code is, and ends the process: such a step can't be interrupted.
+func (w *worker) watch() {
+	last, since := uint64(0), time.Now()
+	for range time.Tick(time.Second) {
+		n := w.beat.Load()
+		if n != last || n%2 == 0 {
+			last, since = n, time.Now()
+			continue
+		}
+		if time.Since(since) < stepLimit {
+			continue
+		}
+		stack := make([]byte, 1<<20)
+		stack = stack[:runtime.Stack(stack, true)]
+		fmt.Fprintf(os.Stderr, "tla-go: a step has not ended after %s: an endless loop, or a call that waits for something outside the model.\n"+
+			"The run before it: -replay %s\nThe code is at:\n%s\n", stepLimit, encodeChoices(w.at.Load().appendTo(nil, int(w.atN.Load()))), busiest(string(stack)))
+		os.Exit(exitError)
+	}
+}
+
+// busiest picks the goroutine of a stack dump that runs model code.
+func busiest(dump string) string {
+	for g := range strings.SplitSeq(dump, "\n\n") {
+		if strings.Contains(g, "rt.(*coroutine).run") && !strings.Contains(g, "[coroutine") {
+			lines := strings.Split(g, "\n")
+			return strings.Join(lines[:min(len(lines), 24)], "\n")
+		}
+	}
+	return dump[:min(len(dump), 4000)]
+}
+
 // run searches one item.
 func (w *worker) run(it item) {
 	s := w.s
@@ -233,7 +275,11 @@ func (w *worker) run(it item) {
 		before := s.memory()
 		from := key
 		external := w.external(c)
+		w.at.Store(seg)
+		w.atN.Store(int64(n - 1))
+		w.beat.Add(1)
 		s.exec(c)
+		w.beat.Add(1)
 		seg.ch = append(seg.ch, c)
 		key = s.key()
 		w.t.head.generated.Add(1)

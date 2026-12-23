@@ -77,6 +77,7 @@ func serve(m *Model, lim limits, tablePath string, slots, id int, in io.Reader, 
 		return err
 	}
 	w := &worker{s: newSched(m, lim), t: t, buckets: map[int][]item{}, log: log}
+	go w.watch()
 	dec, enc := gob.NewDecoder(in), gob.NewEncoder(out)
 	for {
 		var msg toWorker
