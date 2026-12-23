@@ -170,6 +170,8 @@ type outcome struct {
 	reason    string // why the search stopped early, "" when it finished
 	took      time.Duration
 	cpu       time.Duration // of all workers
+	// cut: some runs ended at -max-clock.
+	cut bool
 	// trapped holds the states a Recoverable rule can't be reached from.
 	trapped map[uint64]bool
 }
@@ -340,6 +342,7 @@ func search(dir string, cfg *config, m *Model) (*outcome, error) {
 	for _, n := range waiting {
 		o.waiting += n
 	}
+	o.cut = h.cut.Load() != 0
 	if h.full.Load() != 0 {
 		o.reason = fmt.Sprintf("it reached -max-states (%d)", cfg.maxStates)
 	}

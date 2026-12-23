@@ -789,6 +789,9 @@ func (s *sched) frozen(opts []option) bool {
 	if !s.lim.deadlock || len(s.gs) == 0 || !s.inited || s.crash != nil {
 		return false
 	}
+	if s.cutShort() {
+		return false
+	}
 	for _, o := range opts {
 		if o.c.kind() != kindStart {
 			return false
@@ -802,6 +805,10 @@ func (s *sched) frozen(opts []option) bool {
 	}
 	return true
 }
+
+// cutShort reports whether a timer is due but the run may not move the clock
+// any more, so what would happen next is not known.
+func (s *sched) cutShort() bool { return s.nextTimer() != nil && s.ticks >= s.lim.clock }
 
 // waitsOnly reports whether frozen would try the actions.
 func waitsOnly(opts []option) bool {

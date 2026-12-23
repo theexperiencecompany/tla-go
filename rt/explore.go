@@ -302,6 +302,10 @@ func (w *worker) visit(key uint64, seg *segment, n int) bool {
 			return true
 		}
 	}
+	if w.s.cutShort() {
+		w.t.head.cut.Store(1)
+		holds = ^uint64(0)
+	}
 	w.log.holds(key, holds)
 	if bad == nil {
 		return false

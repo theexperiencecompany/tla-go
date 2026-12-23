@@ -135,7 +135,7 @@ func load(o Options) ([]*packages.Package, *packages.Package, error) {
 	}
 	paths := append([]string{}, o.Instrument...)
 	packages.Visit(list, nil, func(p *packages.Package) {
-		if p.Module != nil && (p.Module.Main || p.Module.Replace != nil && p.Module.Replace.Version == "") && !instrument.Runtime(p.PkgPath) {
+		if p.Module != nil && (p.Module.Main || p.Module.Replace != nil && p.Module.Replace.Version == "") && !instrument.Runtime(p.PkgPath) && !outside(p.GoFiles) {
 			paths = append(paths, p.PkgPath)
 		}
 	})
@@ -160,6 +160,17 @@ func load(o Options) ([]*packages.Package, *packages.Package, error) {
 		return nil, nil, fmt.Errorf("%s was not loaded", list[0].PkgPath)
 	}
 	return pkgs, target, nil
+}
+
+// outside reports whether a package asks to run as it is, for code that is not
+// under check and needs real goroutines, such as a test server.
+func outside(files []string) bool {
+	for _, f := range files {
+		if src, err := os.ReadFile(f); err == nil && strings.Contains(string(src), "\n//tla:outside\n") {
+			return true
+		}
+	}
+	return false
 }
 
 func usesTryLock(pkgs []*packages.Package) bool {

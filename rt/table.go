@@ -25,6 +25,8 @@ type header struct {
 	full      atomic.Int64
 	level     atomic.Int64
 	idle      atomic.Int64
+	// cut is set when -max-clock ended a run that had more to do.
+	cut atomic.Int64
 }
 
 const headerSize = 4096

@@ -161,6 +161,9 @@ func run(m *Model, c *config) (int, error) {
 	fmt.Printf("Model checking completed. No error has been found.\n%s\n", counts)
 	fmt.Printf("Chance that two states shared a fingerprint: %.1g. Merged states double-checked: %d pairs.\n",
 		float64(o.distinct)*float64(o.distinct)/3.7e19, audited)
+	if o.cut {
+		fmt.Printf("Warning: some runs had timers left when -max-clock %d ended them; what follows was not checked.\n", c.clock)
+	}
 	if o.distinct < 20 {
 		fmt.Printf("Warning: only %d distinct states: this proves little; widen the inputs.\n", o.distinct)
 	}
