@@ -68,9 +68,6 @@ func serve(m *Model, lim limits, tablePath string, slots, id int, in io.Reader, 
 	// Collect rarely while small, often once a worker holds half a gigabyte.
 	debug.SetGCPercent(400)
 	debug.SetMemoryLimit(512 << 20)
-	if path := os.Getenv("TLA_GO_SAMPLE"); path != "" && id == 0 {
-		debugSample, _ = os.Create(path)
-	}
 	t, err := openTable(tablePath, slots)
 	if err != nil {
 		return err

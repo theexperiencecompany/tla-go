@@ -161,18 +161,10 @@ func run(m *Model, c *config) (int, error) {
 	fmt.Printf("Model checking completed. No error has been found.\n%s\n", counts)
 	fmt.Printf("Chance that two states shared a fingerprint: %.1g. Merged states double-checked: %d pairs.\n",
 		float64(o.distinct)*float64(o.distinct)/3.7e19, audited)
-	for _, name := range s.unreached(o) {
-		fmt.Println("Warning: " + name)
+	if o.distinct < 20 {
+		fmt.Printf("Warning: only %d distinct states: this proves little; widen the inputs.\n", o.distinct)
 	}
 	return exitPass, nil
-}
-
-// unreached is a hook for vacuity warnings.
-func (s *sched) unreached(o *outcome) []string {
-	if o.distinct < 20 {
-		return []string{fmt.Sprintf("only %d distinct states: this proves little; widen the inputs", o.distinct)}
-	}
-	return nil
 }
 
 func headline(v *Violation) string {

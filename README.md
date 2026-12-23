@@ -116,4 +116,13 @@ Each call happens in one step. Any other goroutine can run before it, and it can
 - Map iteration follows one fixed order, so a bug that depends on Go's random order is not found.
 - A package that starts goroutines or reads the clock itself must be named with `-instrument`.
 
+## Developing
+
+```shell
+go test ./...                                                       # models with known answers
+go run ./internal/fuzz -tlc tla2tools.jar -tool tla-go -to 150      # random programs against TLC
+```
+
+Every bug fix ships a test that failed before it. A change to `rt` or `internal/instrument` must keep the fuzzer at 0 disagreements. Three environment variables help find a wrong merge or a slow spot: `TLA_GO_WATCH=<fingerprint>` audits one state, `TLA_GO_KEEP_GRAPH=<dir>` keeps the state graph, `TLA_GO_CPUPROFILE=<file>` profiles one worker.
+
 MIT licence.

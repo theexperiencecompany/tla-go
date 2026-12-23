@@ -251,15 +251,6 @@ func (w *worker) run(it item) {
 		w.log.tree(from, key, external)
 		if len(s.gs) == 0 {
 			w.t.head.idle.Add(1)
-			if debugSample != nil && key%997 == 0 {
-				p := s.picture()
-				for _, path := range p.order {
-					if !isZeroText(p.leaves[path]) {
-						fmt.Fprintf(debugSample, "%s=%s\n", path, p.leaves[path])
-					}
-				}
-				fmt.Fprintln(debugSample, "----")
-			}
 		}
 		if w.audited(key) {
 			w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
@@ -543,5 +534,3 @@ func decodeRun(text string) ([]uint64, error) {
 	}
 	return out, nil
 }
-
-var debugSample *os.File
