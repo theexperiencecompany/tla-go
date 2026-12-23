@@ -258,6 +258,11 @@ func (w *worker) run(it item) {
 		s.loadRest(it.snap.rest)
 		s.replaying = false
 		s.hashVars()
+		if s.key() != it.snap.key {
+			w.fail(&Violation{Kind: "tool", Name: "a copy is not exact", Detail: "the Clone method of a //tla:env variable returned something different from what it copied, " +
+				"such as an empty slice for a nil one, or a field it left out"}, it.seg.appendTo(nil, it.n))
+			return
+		}
 	} else if err := w.replay(it.seg.appendTo(w.buf[:0], it.n), it.snap); err != nil {
 		w.fail(&Violation{Kind: "tool", Name: "not repeatable", Detail: err.Error() + ": " + nondeterministic}, it.seg.appendTo(nil, it.n))
 		return
