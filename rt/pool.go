@@ -20,6 +20,7 @@ import (
 type wireItem struct {
 	Run         []choice
 	Extra, Next int
+	All         bool
 	Key         uint64
 	Hists       []uint64
 }
@@ -28,6 +29,7 @@ type toWorker struct {
 	Items []wireItem
 	Level int
 	Seed  bool
+	From  []uint64
 	// Report ends the search: the worker writes its graph and answers Final.
 	Report bool
 	// Find asks for the shortest run to one of these states.
@@ -50,11 +52,11 @@ type toParent struct {
 }
 
 func wire(it item) wireItem {
-	return wireItem{it.seg.appendTo(nil, it.n), it.extra, it.next, it.snap.key, it.snap.hists}
+	return wireItem{it.seg.appendTo(nil, it.n), it.extra, it.next, it.all, it.snap.key, it.snap.hists}
 }
 
 func (wi wireItem) item() item {
-	it := item{n: len(wi.Run), snap: &snapshot{key: wi.Key, hists: wi.Hists}, extra: wi.Extra, next: wi.Next}
+	it := item{n: len(wi.Run), snap: &snapshot{key: wi.Key, hists: wi.Hists}, extra: wi.Extra, next: wi.Next, all: wi.All}
 	if len(wi.Run) > 0 {
 		it.seg = &segment{ch: wi.Run}
 	}
@@ -105,7 +107,7 @@ func serve(m *Model, lim limits, tablePath string, slots, id int, in io.Reader, 
 		}
 		w.level = msg.Level
 		if msg.Seed {
-			w.seed()
+			w.seed(msg.From)
 		}
 		for _, wi := range msg.Items {
 			w.push(w.level, wi.item())
@@ -273,7 +275,7 @@ func search(dir string, cfg *config, m *Model) (*outcome, error) {
 	for i := range next {
 		next[i] = -1
 	}
-	if err := send(0, toWorker{Seed: true}); err != nil {
+	if err := send(0, toWorker{Seed: true, From: cfg.start}); err != nil {
 		return nil, err
 	}
 	h.hungry.Store(int64(len(conns) - 1))

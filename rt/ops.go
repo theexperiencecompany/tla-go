@@ -676,6 +676,20 @@ func Frame(args ...any) func(results ...any) {
 	}
 }
 
+// Env notes the contents of a stand-in where a model uses it directly instead
+// of through a Call, and returns the variable.
+func Env[T any](p *T) *T {
+	if s := theSched; running() && !s.replaying {
+		s.w.reset()
+		stop := s.w.stop
+		s.w.stop = nil
+		hasherOf(reflect.TypeFor[T]())(&s.w, unsafe.Pointer(p))
+		s.w.stop = stop
+		s.saw(s.cur, mix(s.w.h, s.w.sync))
+	}
+	return p
+}
+
 // Read notes the value of a plain state variable where code reads it.
 func Read[T any](p *T) T {
 	if running() && !theSched.replaying {

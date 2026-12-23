@@ -17,12 +17,14 @@ type Plan struct {
 	observes map[string]bool
 	// plain holds the state variables whose every read can be noted.
 	plain map[types.Object]bool
+	// env holds the model's stand-ins.
+	env map[types.Object]bool
 }
 
 // NewPlan studies the packages about to be rewritten. state lists the model's
-// variables that may be plain.
-func NewPlan(pkgs []*packages.Package, model *packages.Package, state []types.Object) *Plan {
-	p := &Plan{observes: map[string]bool{}, plain: map[types.Object]bool{}}
+// variables that may be plain, env its stand-ins.
+func NewPlan(pkgs []*packages.Package, model *packages.Package, state, env []types.Object) *Plan {
+	p := &Plan{observes: map[string]bool{}, plain: map[types.Object]bool{}, env: map[types.Object]bool{}}
 	calls := map[string][]string{}
 	for _, pkg := range pkgs {
 		for _, file := range pkg.Syntax {
@@ -45,6 +47,9 @@ func NewPlan(pkgs []*packages.Package, model *packages.Package, state []types.Ob
 				}
 			}
 		}
+	}
+	for _, v := range env {
+		p.env[v] = true
 	}
 	for _, v := range state {
 		if !hasPointers(v.Type(), map[types.Type]bool{}) && onlyValueUses(model, v) {

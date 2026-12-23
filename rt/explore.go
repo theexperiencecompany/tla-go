@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -51,6 +52,8 @@ type item struct {
 	// extra and next pick the choice: the next-th of those that cost extra
 	// more than the run so far, not counting the one already followed.
 	extra, next int
+	// all: no choice was followed.
+	all bool
 }
 
 // Violation is a broken rule and the choices that lead to it.
@@ -75,24 +78,53 @@ type worker struct {
 	ruleChecks int
 }
 
-// audited selects the states whose merging is double-checked afterwards.
-func audited(key uint64) bool { return key%509 == 0 }
+// audited selects the states whose merging is double-checked afterwards: all
+// of a small model's, a sample of a large one's.
+func (w *worker) audited(key uint64) bool {
+	return key%509 == 0 || w.t.head.distinct.Load() < 3000 || key == watched
+}
+
+// watched is one more state to audit, from TLA_GO_WATCH, for chasing a merge
+// that two searches disagree on.
+var watched, _ = strconv.ParseUint(os.Getenv("TLA_GO_WATCH"), 0, 64)
 
 func (w *worker) push(cost int, it item) { w.buckets[cost] = append(w.buckets[cost], it) }
 
-// seed queues the initial state. Exactly one worker calls it.
-func (w *worker) seed() {
+// seed queues the first state: the initial one, or the one a given run leads
+// to. Exactly one worker calls it.
+func (w *worker) seed(from []uint64) {
 	s := w.s
 	s.reset()
 	s.replaying = false
 	key := s.key()
+	run := make([]choice, len(from))
+	for i, u := range from {
+		run[i] = choice(u)
+		if !s.allowed(run[i], nil) {
+			w.fail(&Violation{Kind: "tool", Name: "-from does not fit this model", Detail: fmt.Sprintf("step %d is not possible", i+1)}, run[:i])
+			return
+		}
+		s.exec(run[i])
+		key = s.key()
+	}
+	var seg *segment
+	if len(run) > 0 {
+		seg = &segment{ch: run}
+	}
 	w.t.add(key)
-	w.log.tree(0, key, false)
-	if w.visit(key, nil, 0) {
+	if w.log.recoverable {
+		w.log.path(key, seg, len(run))
+	}
+	if w.visit(key, seg, len(run)) {
 		return
 	}
 	w.opts = s.options(w.opts)
-	w.leave(nil, 0, w.snap(key), w.opts, -1)
+	for _, o := range w.opts {
+		// An item of the first state stands for every choice of one cost.
+		if !slices.ContainsFunc(w.buckets[o.cost], func(it item) bool { return it.extra == o.cost }) {
+			w.push(o.cost, item{seg: seg, n: len(run), snap: w.snap(key), extra: o.cost, all: true})
+		}
+	}
 }
 
 func (w *worker) snap(key uint64) *snapshot {
@@ -128,7 +160,7 @@ func ordinary(opts []option) int {
 // pick returns the choice it stands for and whether there are more like it.
 func (it *item) pick(opts []option) (c choice, more bool) {
 	followed := ordinary(opts)
-	if it.seg == nil {
+	if it.all {
 		followed = -1
 	}
 	k := 0
@@ -211,7 +243,7 @@ func (w *worker) run(it item) {
 		}
 		if !w.t.add(key) {
 			w.log.edge(from, key, external)
-			if audited(key) && key != from {
+			if w.audited(key) && key != from {
 				w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
 			}
 			return
@@ -229,7 +261,7 @@ func (w *worker) run(it item) {
 				fmt.Fprintln(debugSample, "----")
 			}
 		}
-		if audited(key) {
+		if w.audited(key) {
 			w.log.sample(key, seg.appendTo(nil, n), w.snap(key))
 		}
 		if w.log.recoverable {
@@ -377,10 +409,10 @@ func (l *stateLog) path(key uint64, seg *segment, n int) {
 	l.paths = append(l.paths, pathRecord{key, seg, n})
 }
 
-const maxSamples = 4000
+const maxSamples = 6000
 
 func (l *stateLog) sample(key uint64, run []choice, sn *snapshot) {
-	if len(l.samples) < maxSamples {
+	if len(l.samples) < maxSamples || key == watched {
 		l.samples = append(l.samples, sample{key, run, sn.hists})
 	}
 }
@@ -454,7 +486,7 @@ func (w *worker) audit(samples []sample, budget int) (int, *Violation) {
 			first[sm.Key] = sm
 			continue
 		}
-		if slices.Equal(a.Run, sm.Run) || done[sm.Key] >= 2 {
+		if slices.Equal(a.Run, sm.Run) || done[sm.Key] >= 2 && sm.Key != watched {
 			continue
 		}
 		if pairs >= budget {

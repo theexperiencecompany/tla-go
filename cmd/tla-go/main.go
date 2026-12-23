@@ -29,6 +29,7 @@ const usage = `tla-go checks Go code against every order of calls, goroutines an
   -deadlock=false       don't report goroutines that wait forever
   -workers N            worker processes (default: every core)
   -replay run           repeat the run a violation printed
+  -from run             search onward from where a printed run ends
   -full-state           print every variable at every step
 
 Exit codes: 0 no error, 1 a rule is broken, 2 the check could not run, 3 it did not finish.

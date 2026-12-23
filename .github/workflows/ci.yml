@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Format and vet
+        run: test -z "$(gofmt -l .)" && go vet ./...
+      - run: go test -count=1 ./...
+      - name: Get TLC
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - name: Compare 150 random programs with TLC
+        run: |
+          go build -o "$RUNNER_TEMP/tla-go" ./cmd/tla-go
+          go run ./internal/fuzz -tool "$RUNNER_TEMP/tla-go" -tlc "$RUNNER_TEMP/tla2tools.jar" -from 0 -to 150 -jobs 4

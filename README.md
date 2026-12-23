@@ -69,7 +69,7 @@ Arguments take every value of their type: both booleans, a few numbers and strin
 | `//tla:external` | something a user or another system does |
 | `//tla:recoverable` (on a rule) | the rule need not hold now, but the system must always be able to get to where it does, without failures or outside help |
 | `//tla:atrest` (on a rule) | checked only when nothing is running |
-| `//tla:env` (on a variable) | a stand-in, such as a fake database: the code reaches it only inside `tla.Call` |
+| `//tla:env` (on a variable) | a stand-in, such as a fake database: the code under check reaches it only inside `tla.Call` |
 
 ### Real code
 

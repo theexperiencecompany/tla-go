@@ -63,13 +63,15 @@ func Build(o Options) (bin string, cleanup func(), err error) {
 		return "", remove, nil
 	}
 
-	var state []types.Object
+	var state, env []types.Object
 	for _, v := range m.Vars {
-		if !v.Env {
+		if v.Env {
+			env = append(env, v.Obj)
+		} else {
 			state = append(state, v.Obj)
 		}
 	}
-	plan := instrument.NewPlan(pkgs, target, state)
+	plan := instrument.NewPlan(pkgs, target, state, env)
 	for _, v := range m.Vars {
 		v.Plain = plan.Plain(v.Obj)
 	}

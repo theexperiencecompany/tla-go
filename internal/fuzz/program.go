@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 )
 
@@ -38,6 +39,15 @@ type proc struct {
 	name     string
 	ops      []op
 	children []*proc
+	// helpers are stretches of ops the Go version moves into a function.
+	helpers []helper
+}
+
+// helper is one such function. It gets the local a as a value and returns it,
+// or a pointer to it.
+type helper struct {
+	from, to int
+	pointer  bool
 }
 
 type program struct {
@@ -74,10 +84,17 @@ func (g *generator) proc(name string, top bool) *proc {
 		n++
 	}
 	for range n {
+		from := len(p.ops)
 		p.ops = append(p.ops, g.ops(p, top)...)
+		if g.r.IntN(2) == 0 && !slices.ContainsFunc(p.ops[from:], ownFrame) {
+			p.helpers = append(p.helpers, helper{from, len(p.ops), g.r.IntN(2) == 0})
+		}
 	}
 	return p
 }
+
+// ownFrame reports whether an op only works in its process's own function.
+func ownFrame(o op) bool { return o.kind == opLeave || o.kind == opSpawn || o.kind == opWait }
 
 func (g *generator) ops(p *proc, top bool) []op {
 	plain := func() op {
@@ -130,19 +147,56 @@ func Reached() bool { return reach.Record(x, y) }
 `, name, p.buffered, p.badX, p.badY)
 	for i, a := range p.actions {
 		fmt.Fprintf(&b, "\n//tla:calls %d\nfunc %s() {\n", p.calls[i], a.name)
-		a.goBody(&b, "\t")
-		b.WriteString("}\n")
+		var after strings.Builder
+		a.goBody(&b, &after, "\t")
+		b.WriteString("}\n" + after.String())
 	}
 	return b.String()
 }
 
-func (p *proc) goBody(b *strings.Builder, in string) {
+func (p *proc) goBody(b, after *strings.Builder, in string) {
 	line := func(format string, args ...any) { fmt.Fprintf(b, in+format+"\n", args...) }
 	line("a := 0")
 	line("_ = a")
 	if len(p.children) > 0 {
 		line("var wg sync.WaitGroup")
 	}
+	for i := 0; i < len(p.ops); i++ {
+		if k := slices.IndexFunc(p.helpers, func(h helper) bool { return h.from == i }); k >= 0 {
+			h := p.helpers[k]
+			name := strings.ToLower(fmt.Sprintf("%shelp%d", p.name, k))
+			part := &proc{name: name, ops: p.ops[h.from:h.to]}
+			if h.pointer {
+				line("%s(&a)", name)
+				fmt.Fprintf(after, "\nfunc %s(out *int) {\n\ta := *out\n\tdefer func() { *out = a }()\n", name)
+			} else {
+				line("a = %s(a)", name)
+				fmt.Fprintf(after, "\nfunc %s(a int) int {\n", name)
+			}
+			part.goOps(after, "\t")
+			if !h.pointer {
+				after.WriteString("\treturn a\n")
+			}
+			after.WriteString("}\n")
+			i = h.to - 1
+			continue
+		}
+		o := p.ops[i]
+		if o.kind == opSpawn {
+			for _, c := range p.children {
+				line("wg.Go(func() {")
+				c.goBody(b, after, in+"\t")
+				line("})")
+			}
+			continue
+		}
+		(&proc{ops: []op{o}}).goOps(b, in)
+	}
+}
+
+// goOps writes operations that need nothing but the local a.
+func (p *proc) goOps(b *strings.Builder, in string) {
+	line := func(format string, args ...any) { fmt.Fprintf(b, in+format+"\n", args...) }
 	for _, o := range p.ops {
 		switch o.kind {
 		case opRead:
@@ -170,12 +224,6 @@ func (p *proc) goBody(b *strings.Builder, in string) {
 			line("if err := tla.Do(tla.Write(\"set\"), func() error { %s = %d; return nil }); err != nil {", o.v, o.c)
 			line("\ta = 2")
 			line("}")
-		case opSpawn:
-			for _, c := range p.children {
-				line("wg.Go(func() {")
-				c.goBody(b, in+"\t")
-				line("})")
-			}
 		case opWait:
 			line("wg.Wait()")
 		}

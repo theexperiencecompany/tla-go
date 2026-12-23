@@ -23,7 +23,8 @@ const (
 type config struct {
 	workers, tasks, faults, clock, maxStates int
 	budget                                   time.Duration
-	replay                                   string
+	replay, from                             string
+	start                                    []uint64
 	audit                                    int
 	verbose, deadlock                        bool
 }
@@ -36,7 +37,8 @@ func (c *config) flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.maxStates, "max-states", 20_000_000, "stop after this many distinct states")
 	fs.DurationVar(&c.budget, "time", time.Hour, "stop searching after this long")
 	fs.StringVar(&c.replay, "replay", "", "repeat the run a violation printed")
-	fs.IntVar(&c.audit, "audit", 300, "merged state pairs to double-check after a pass (0: none)")
+	fs.StringVar(&c.from, "from", "", "search onward from where this printed run ends")
+	fs.IntVar(&c.audit, "audit", 1000, "merged state pairs to double-check after a pass (0: none)")
 	fs.BoolVar(&c.deadlock, "deadlock", true, "report goroutines that wait forever")
 	fs.BoolVar(&c.verbose, "full-state", false, "print every variable at every step, not only changes")
 }
@@ -106,11 +108,21 @@ func run(m *Model, c *config) (int, error) {
 		fmt.Printf("Error: %s\n", headline(broken))
 		return exitViolation, nil
 	}
+	if c.from != "" {
+		var err error
+		if c.start, err = decodeRun(c.from); err != nil {
+			return exitError, err
+		}
+	}
 	dir, err := os.MkdirTemp("", "tla-go-")
 	if err != nil {
 		return exitError, err
 	}
-	defer os.RemoveAll(dir)
+	if keep := os.Getenv("TLA_GO_KEEP_GRAPH"); keep != "" {
+		defer func() { _ = os.Rename(dir, keep) }()
+	} else {
+		defer os.RemoveAll(dir)
+	}
 	fmt.Printf("Checking %s: %d state variables, %d actions, %d rules, on %d workers.\n",
 		m.Name, len(m.Vars), len(m.Actions), len(m.Rules), c.workers)
 	o, err := search(dir, c, m)
@@ -120,7 +132,7 @@ func run(m *Model, c *config) (int, error) {
 	s := newSched(m, c.limits())
 	v := o.violation
 	audited := 0
-	if v == nil && o.reason == "" && c.audit > 0 {
+	if (v == nil || watched != 0) && o.reason == "" && c.audit > 0 {
 		w := &worker{s: s, buckets: map[int][]item{}, log: &stateLog{}}
 		audited, v = w.audit(o.samples, c.audit)
 	}

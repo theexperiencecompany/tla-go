@@ -130,6 +130,9 @@ func (f *File) edit(n ast.Node, from, to token.Pos) (edit, bool) {
 		if v := f.info.Uses[n]; v != nil && f.plan.plain[v] && !f.lhs[n] {
 			return whole(func() string { return f.rt("Read(&") + n.Name + ")" })
 		}
+		if v := f.info.Uses[n]; v != nil && f.plan.env[v] && !f.lhs[n] {
+			return whole(func() string { return "(*" + f.rt("Env(&") + n.Name + "))" })
+		}
 	case *ast.GoStmt:
 		return whole(func() string { return f.goStmt(n) })
 	case *ast.SelectStmt:
