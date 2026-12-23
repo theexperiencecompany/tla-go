@@ -635,7 +635,16 @@ func RangeMap[M ~map[K]V, K comparable, V any](m M) iter.Seq2[K, V] {
 		for k := range m {
 			keys = append(keys, k)
 		}
-		slices.SortFunc(keys, compareKeys[K])
+		switch ks := any(keys).(type) {
+		case []string:
+			slices.Sort(ks)
+		case []int:
+			slices.Sort(ks)
+		case []int64:
+			slices.Sort(ks)
+		default:
+			slices.SortFunc(keys, compareKeys[K])
+		}
 		for _, k := range keys {
 			if v, ok := m[k]; ok && !yield(k, v) {
 				return
@@ -645,14 +654,6 @@ func RangeMap[M ~map[K]V, K comparable, V any](m M) iter.Seq2[K, V] {
 }
 
 func compareKeys[K comparable](a, b K) int {
-	switch x := any(a).(type) {
-	case string:
-		return cmp.Compare(x, any(b).(string))
-	case int:
-		return cmp.Compare(x, any(b).(int))
-	case int64:
-		return cmp.Compare(x, any(b).(int64))
-	}
 	w := &walker{seen: map[unsafe.Pointer]uint64{}}
 	return cmp.Compare(hashOf(w, &a), hashOf(w, &b))
 }
@@ -699,7 +700,10 @@ func Frame(args ...any) func(results ...any) {
 // Env notes the contents of a stand-in where a model uses it directly instead
 // of through a Call, and returns the variable.
 func Env[T any](p *T) *T {
-	if s := theSched; running() && !s.replaying {
+	// Within one step nothing else runs, so what the variable holds later in it
+	// follows from what it held at first.
+	if s := theSched; running() && !s.replaying && !slices.Contains(s.cur.noted, unsafe.Pointer(p)) {
+		s.cur.noted = append(s.cur.noted, unsafe.Pointer(p))
 		s.w.reset()
 		stop := s.w.stop
 		s.w.stop = nil

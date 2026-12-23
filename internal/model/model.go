@@ -157,7 +157,13 @@ func (m *Model) Generate(resets []string) (string, error) {
 	b.WriteString("// TLAGoModel describes this package to the checker.\nfunc TLAGoModel() *tlart.Model {\n\treturn &tlart.Model{\n")
 	fmt.Fprintf(&b, "\t\tName: %q,\n\t\tTryLocks: %t,\n\t\tVars: []tlart.Var{\n", m.Pkg.PkgPath, m.TryLocks)
 	for _, v := range m.Vars {
-		fmt.Fprintf(&b, "\t\t\t{Name: %q, Ptr: &%s, Env: %t, Plain: %t},\n", v.Name, v.Name, v.Env, v.Plain)
+		fmt.Fprintf(&b, "\t\t\t{Name: %q, Ptr: &%s, Env: %t, Plain: %t", v.Name, v.Name, v.Env, v.Plain)
+		if !v.Plain && clones(v.Obj.Type()) {
+			t := g.typeName(v.Obj.Type())
+			// The copy kept is never handed out: each use gets its own.
+			fmt.Fprintf(&b, ", Clone: func() any { return %s.Clone() }, Set: func(c any) { %s = c.(%s).Clone() }", v.Name, v.Name, t)
+		}
+		b.WriteString("},\n")
 	}
 	b.WriteString("\t\t},\n\t\tActions: []tlart.Action{\n")
 	for _, a := range m.Actions {
@@ -192,6 +198,17 @@ func (m *Model) Generate(resets []string) (string, error) {
 		fmt.Fprintf(&head, "import %s %q\n", g.imports[p], p)
 	}
 	return head.String() + "\n" + b.String(), nil
+}
+
+// clones reports whether t has a method Clone() t.
+func clones(t types.Type) bool {
+	obj, _, _ := types.LookupFieldOrMethod(t, true, nil, "Clone")
+	f, ok := obj.(*types.Func)
+	if !ok {
+		return false
+	}
+	sig := f.Signature()
+	return sig.Params().Len() == 0 && sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type(), t)
 }
 
 func (g *Generator) action(b *strings.Builder, f *Func) error {

@@ -72,6 +72,8 @@ Arguments take every value of their type: both booleans, a few numbers and strin
 | `//tla:outside` (above a package clause) | leave this package as it is: it is a helper that needs real goroutines, not code under check |
 | `//tla:env` (on a variable) | a stand-in, such as a fake database: the code under check reaches it only inside `tla.Call` |
 
+If a variable's type has a method `Clone() T` that copies everything it holds, tla-go saves states at rest with it instead of repeating the run that led to them. That is much faster for a model with a large state.
+
 ### Real code
 
 Import your code and call it. Goroutines, channels, `select`, `sync`, `sync/atomic`, `time` and `context` are put under tla-go's control when it builds the checker, through Go's build overlay. No file of yours changes.

@@ -40,6 +40,10 @@ type Var struct {
 	// Plain marks a variable without pointers whose every read in the code
 	// goes through Read, so a goroutine knows only what it read of it.
 	Plain bool
+	// Clone copies the variable's value, for one whose type has a Clone method;
+	// Set puts such a copy back.
+	Clone func() any
+	Set   func(any)
 }
 
 // Action is one function the checker may start, once per argument choice.
@@ -141,6 +145,8 @@ type gor struct {
 	locked bool
 	// frames holds hist as it was when each function now running was called.
 	frames []uint64
+	// noted holds the stand-ins the model read directly in this step.
+	noted []unsafe.Pointer
 }
 
 type killSignal struct{}
@@ -175,12 +181,13 @@ type sched struct {
 	// the variables read through Read.
 	proc, env, plain uint64
 	// sync is which locks of the process are held and what channels hold.
-	sync      uint64
-	w         walker
-	vars      []hashFn
-	varPtr    []unsafe.Pointer
-	varVal    []reflect.Value
-	plainOnly bool
+	sync   uint64
+	w      walker
+	vars   []hashFn
+	varPtr []unsafe.Pointer
+	varVal []reflect.Value
+	// copies: every variable can be copied, so a state at rest can be too.
+	copies bool
 	// names and labels identify each action and argument choice.
 	names  [][]string
 	labels [][]uint64
@@ -215,15 +222,16 @@ func newSched(m *Model, lim limits) *sched {
 		}
 		s.names, s.labels = append(s.names, names), append(s.labels, labels)
 	}
-	s.plainOnly = !slices.ContainsFunc(m.Vars, func(v Var) bool { return !v.Plain })
+	s.copies = !slices.ContainsFunc(m.Vars, func(v Var) bool { return !v.Plain && v.Clone == nil })
 	theSched = s
 	return s
 }
 
 // rest is a state in which no goroutine runs and every variable is plain
-// data: copying it back replaces repeating the run that led to it.
+// data or can copy itself: copying it back replaces repeating the run that led to it.
 type rest struct {
 	vals          []reflect.Value
+	clones        []any
 	calls         []int
 	faults, ticks int
 	now           int64
@@ -231,11 +239,16 @@ type rest struct {
 
 // saveRest copies the state, or returns nil when that would miss something.
 func (s *sched) saveRest() *rest {
-	if !s.plainOnly || len(s.gs) > 0 || len(s.timers) > 0 || !s.inited {
+	if !s.copies || len(s.gs) > 0 || len(s.timers) > 0 || !s.inited {
 		return nil
 	}
 	r := &rest{vals: make([]reflect.Value, len(s.varPtr)), calls: slices.Clone(s.calls), faults: s.faults, ticks: s.ticks, now: s.now}
+	r.clones = make([]any, len(r.vals))
 	for i := range r.vals {
+		if c := s.m.Vars[i].Clone; c != nil {
+			r.clones[i] = c()
+			continue
+		}
 		r.vals[i] = reflect.New(s.varVal[i].Type()).Elem()
 		r.vals[i].Set(s.varVal[i])
 	}
@@ -245,6 +258,10 @@ func (s *sched) saveRest() *rest {
 func (s *sched) loadRest(r *rest) {
 	s.clear()
 	for i, v := range r.vals {
+		if set := s.m.Vars[i].Set; set != nil {
+			set(r.clones[i])
+			continue
+		}
 		s.varVal[i].Set(v)
 	}
 	copy(s.calls, r.calls)
@@ -445,7 +462,7 @@ func (s *sched) resume(g *gor, variant int) {
 		// variant means is noted by the operation itself.
 		g.hist = mix(g.hist, s.proc)
 	}
-	g.pick = variant
+	g.pick, g.noted = variant, g.noted[:0]
 	s.cur, s.last = g, g
 	s.proceed(g)
 	s.cur = nil
