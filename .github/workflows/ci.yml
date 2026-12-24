@@ -23,7 +23,8 @@ jobs:
       - run: go test -count=1 ./...
       - name: Get TLC
         run: |
-          curl -fsSLo "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          # Our own copy: TLA+ replaces the file in its v1.8.0 release.
+          curl -fsSLo "$RUNNER_TEMP/tla2tools.jar" https://github.com/theexperiencecompany/tla-py/releases/download/tla2tools-7c00e6c/tla2tools.jar
           echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
       - name: Compare 150 random programs with TLC
         run: |
